@@ -309,7 +309,7 @@ for (method in names(Methods)) {
     print(round(abs(Results$Means - true_values), 3))
     # 95% credible intervals.
     CI <- sapply(parameters, function(p)
-      quantile(Results[[p]], c(0.025, 0.97 5)))
+      quantile(Results[[p]], c(0.025, 0.975)))
     print(round(CI, 3))}}
 ```
 
@@ -349,17 +349,17 @@ set.seed(4008)
 K <- 50000;nsamples <- 8000
 # Storage for package results.
 Results_IS_pkg <- list()
+# Storage for computational runtimes.
+Time_IS_pkg <- numeric(length(Datasets))
 # Define prior distribution.
 logprior_IS <- function(param) {
-  sum(dnorm(param[1:3],
-            mean = c(beta0mean, beta1mean, beta2mean),
-            sd = sqrt(c(beta0var, beta1var, beta2var)),
-            log = TRUE)) +
-    dgamma(param[4], shape = taushape, rate = taurate, log = TRUE)}
+  sum(dnorm(param[1:3],mean = c(beta0mean, beta1mean, beta2mean), sd = sqrt(c(beta0var, beta1var, beta2var)),log = TRUE)) + dgamma(param[4], shape = taushape, rate = taurate, log = TRUE)}
 # Define proposal distribution (same as prior).
 proposal_IS <- function(n) { cbind( rnorm(n, beta0mean, sqrt(beta0var)),rnorm(n, beta1mean, sqrt(beta1var)),rnorm(n, beta2mean, sqrt(beta2var)),rgamma(n, shape = taushape, rate = taurate))}
 # Apply importance sampling to each dataset.
 for (i in 1:length(Datasets)) {
+  # Record starting time.
+  Start <- Sys.time()
   # Select dataset.
   Data <- Datasets[[i]]
   # Define log posterior.
@@ -370,7 +370,11 @@ for (i in 1:length(Datasets)) {
   selected <- sample(1:K, size = nsamples, replace = TRUE, prob = fit$weights)
   samples <- fit$draws[selected, ]
   # Store results.
-  Results_IS_pkg[[i]] <- list(Means = setNames(fit$post_means, c("Beta0", "Beta1", "Beta2", "Tau")), Beta0 = samples[,1], Beta1 = samples[,2], Beta2 = samples[,3], Tau = samples[,4])}
+  Results_IS_pkg[[i]] <- list(Means = setNames(fit$post_means, c("Beta0", "Beta1", "Beta2", "Tau")), Beta0 = samples[,1], Beta1 = samples[,2], Beta2 = samples[,3], Tau = samples[,4])
+  # Record computational runtime in seconds.
+  Time_IS_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
+# Display computational runtimes.
+print(Time_IS_pkg)
 ```
 
 
@@ -403,28 +407,50 @@ for (i in 1:length(Results_IS_pkg)) {
 
 
 ```{r}
-#Metropolis-Hastings using R package.
-# Set seed.
+# Metropolis-Hastings using R package.
 set.seed(4008)
-# Storage for package results.
+# Storage for package results and runtimes.
 Results_MH_pkg <- list()
-# Apply Metropolis-Hastings to each dataset.
-for (i in 1:length(Datasets)) {par(mfrow = c(1,1), mar = c(2,2,2,1))
-  # Select data set.
+Time_MH_pkg <- numeric(length(Datasets))
+for (i in 1:length(Datasets)) {
+  Start <- Sys.time()
   Data <- Datasets[[i]]
+  n <- nrow(Data)
+ # Same proposal standard deviations as own implementation.
+  proposal_sd <- c(0.5, 0.5, 0.5, 0.2)*sqrt(30/n)
   # Run package Metropolis-Hastings.
-  res <- metropolis_glm(Y ~ X1 + X2,data = Data,family = gaussian(),iter = 8000,burnin = 2000,inits = c(0, 0, 0, 0),pm = c(0, beta0mean, beta1mean, beta2mean),pv = c(1, beta0var, beta1var, beta2var),adaptive = TRUE,guided = TRUE,block = FALSE)
-  # Convert results to MCMC object.
-  res2 <- as.mcmc(res)
+  fit <- mcmc::metrop(obj = function(param) logposterior(param, Data),initial = c(0, 0, 0, 1),nbatch = 10000,blen = 1,scale = proposal_sd)
+  # Remove burn-in.
+  samples <- fit$batch[2001:10000, ]
+  colnames(samples) <- c("Beta0", "Beta1", "Beta2", "Tau")
   # Store results.
-  Results_MH_pkg[[i]] <- res2
-  # Display posterior summaries.
-  print(paste("Dataset", i))
-  print(summary(res2))
-  # Plot results.
-  plot(res2)}
+  Results_MH_pkg[[i]] <- list(Means = colMeans(samples),Beta0 = samples[,1],Beta1 = samples[,2],Beta2 = samples[,3],Tau = samples[,4],Acceptance = fit$accept)
+  # Record computational runtime.
+  Time_MH_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
+print(Time_MH_pkg)
 ```
 
+```{r}
+# Display Metropolis-Hastings package results.
+parameters <- c("Beta0", "Beta1", "Beta2", "Tau")
+for (i in 1:length(Results_MH_pkg)) {
+  Results <- Results_MH_pkg[[i]]
+  print(paste("Dataset", i))
+  # Posterior means.
+  print("Posterior means:")
+  print(round(Results$Means, 3))
+  # Absolute estimation errors.
+  print("Absolute estimation errors:")
+  print(round(abs(Results$Means - true_values), 3))
+  # 95% credible intervals.
+  print("95% credible intervals:")
+  CI <- sapply(parameters, function(p)
+    quantile(Results[[p]], c(0.025, 0.975)))
+  print(round(CI, 3))
+  # Acceptance rate.
+  print("Acceptance rate:")
+  print(round(Results$Acceptance, 3))}
+```
 
 ```{r}
 # Gibbs Sampling using R package.
@@ -432,8 +458,12 @@ for (i in 1:length(Datasets)) {par(mfrow = c(1,1), mar = c(2,2,2,1))
 set.seed(4008)
 # Storage for package results.
 Results_Gibbs_pkg <- list()
+# Storage for computational runtimes.
+Time_Gibbs_pkg <- numeric(length(Datasets))
 # Apply Gibbs sampling to each dataset.
 for (i in 1:length(Datasets)) {
+  # Record starting time.
+  Start <- Sys.time()
   # Select dataset.
   Data <- Datasets[[i]]
   # Run Gibbs sampler.
@@ -445,7 +475,11 @@ for (i in 1:length(Datasets)) {
   # Calculate posterior means.
   posterior_means <- c(Beta0 = mean(samples[,"(Intercept)"]),Beta1 = mean(samples[,"X1"]),Beta2 = mean(samples[,"X2"]),Tau = mean(posterior_tau))
   # Store results.
-  Results_Gibbs_pkg[[i]] <- list(Means = posterior_means,Beta0 = samples[,"(Intercept)"],Beta1 = samples[,"X1"],Beta2 = samples[,"X2"],Tau = posterior_tau)}
+  Results_Gibbs_pkg[[i]] <- list(Means = posterior_means,Beta0 = samples[,"(Intercept)"],Beta1 = samples[,"X1"],Beta2 = samples[,"X2"],Tau = posterior_tau)
+  # Record computational runtime in seconds.
+  Time_Gibbs_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
+# Display computational runtimes.
+print(Time_Gibbs_pkg)
 ```
 
 
@@ -532,6 +566,26 @@ for (v in prior_vars) {
     print(round(posterior_means, 3))
     print(round(credible_intervals, 3))}}
 ```
+Plot posterior densities for prior sensitivity analysis.
+```{r}
+#Plot posterior densities for prior sensitivity analysis.
+Prior_Densities <- data.frame()
+#Extract posterior samples for Beta1 and Beta2.
+for (v in prior_vars) {
+  for (i in c(1,5)) {
+    Prior_Densities <- rbind(Prior_Densities,
+      data.frame(Beta1 = Results_Prior[[as.character(v)]][[as.character(i)]]$Samples[,"Beta1"],Beta2 = Results_Prior[[as.character(v)]][[as.character(i)]]$Samples[,"Beta2"],Prior = as.character(v), Dataset = i))}}
+#Label prior variances.
+Prior_Densities$Prior <- factor(Prior_Densities$Prior,levels = c("0.25","4","25"))
+#Label datasets.
+Prior_Densities$Dataset <- factor(Prior_Densities$Dataset,levels = c(1,5), labels = c("n = 30","n = 1000"))
+#Plot posterior densities for Beta1.
+ggplot(Prior_Densities, aes(x = Beta1, colour = Prior)) +geom_density(linewidth = 1) +geom_vline(xintercept = Truebeta_1, colour = "red", linetype = "dashed") +facet_wrap(~Dataset, scales = "free_y") +labs(x = expression(beta[1]), y = "Posterior density", colour = "Prior variance") +theme_bw() +theme(legend.position = "top", panel.grid = element_blank())
+#Plot posterior densities for Beta2.
+ggplot(Prior_Densities, aes(x = Beta2, colour = Prior)) +geom_density(linewidth = 1) +geom_vline(xintercept = Truebeta_2, colour = "red", linetype = "dashed") +facet_wrap(~Dataset, scales = "free_y") +labs(x = expression(beta[2]), y = "Posterior density", colour = "Prior variance") +theme_bw() +theme(legend.position = "top", panel.grid = element_blank())
+```
+
+
 Bar chart for Confidence/Credible interval sizes.
 ```{r}
 #For beta1.
@@ -576,4 +630,5 @@ Widths$Method <- factor(Widths$Method,levels = c("LS/ML","IS","MH","GS"))
 #Plot interval widths.
 ggplot(Widths, aes(x = Dataset, y = Width, fill = Method)) +geom_col(position = "dodge") +labs(x = "", y = "95% interval width") +theme_bw() + theme(legend.position = "top",panel.grid = element_blank())
 ```
+
 
