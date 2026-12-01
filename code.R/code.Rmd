@@ -5,139 +5,129 @@ date: "2026-11-21"
 output: html_document
 ---
 
-```{r setup, include=FALSE}
-```
 
 Packages and libraries to be used later.
 ```{r}
-#Install required packages.
-install.packages(c("ggplot2", "lsmeans", "metropolis", "MCMCpack", "CompRiskRel"))
+# Install required packages
+install.packages(c("ggplot2", "dplyr", "mcmc","MCMCpack", "CompRiskRel"))
 ```
 
 ```{r}
 library(ggplot2)
-library(lsmeans)
-library(metropolis)
-library(coda)
+library(dplyr)
+library(mcmc)
 library(MCMCpack)
 library(CompRiskRel)
 ```
 
 Set True parameter values.
 ```{r}
+#True Parameter values.
 Truebeta_0 <- 1; Truebeta_1 <- 2; Truebeta_2 <- -1; Truetau <- 1
 true_values <- c(Beta0 = Truebeta_0, Beta1 = Truebeta_1, Beta2 = Truebeta_2, Tau = Truetau)
 ```
 
 Data generation.
 ```{r}
+#Set random seed, sample sizes. correlation coefficient and number of repetitions.
 set.seed(4008)
-#Sample Sizes.
-n_vals <- c(30,250,1000)
-#Correlation coefficients.
-Rho_vals <- c(0,0.9)
+n_vals <- c(30, 250, 1000)
+Rho_vals <- c(0, 0.9)
+R <- 50
+
+#Storage for datasets and simulation information.
 Datasets <- list()
-#Counter for loops.
+Simulation_Info <- data.frame()
+# Counter for loops.
 i <- 1
 for (n in n_vals) {
-  #Generate first explanatory variables and error.
-  X1 <- rnorm(n, mean = 0, sd = 1);Z <- rnorm(n, mean = 0, sd = 1);Eps <- rnorm(n, mean = 0, sd = sqrt(1/Truetau)) 
   for (Rho in Rho_vals) {
-    #Generate second explanatory variable and outcome.
-    X2 <- Rho*X1 + sqrt(1-Rho^2)*Z;Y <- Truebeta_0 + Truebeta_1*X1 + Truebeta_2*X2 + Eps 
-    #Store data set.
-    Data <- data.frame(Y,X1,X2)
-    Datasets[[i]] <- Data
-    i <- i + 1}}
+    for (r in 1:R) {
+      #Generate explanatory variables and errors.
+      X1 <- rnorm(n, mean = 0, sd = 1)
+      Z <- rnorm(n, mean = 0, sd = 1)
+      Eps <- rnorm(n, mean = 0, sd = sqrt(1/Truetau))
+      X2 <- Rho*X1 + sqrt(1-Rho^2)*Z
+      #Generate outcome.
+      Y <- Truebeta_0 + Truebeta_1*X1 +Truebeta_2*X2 + Eps
+      #Store dataset.
+      Datasets[[i]] <- data.frame(Y, X1, X2)
+      # Store simulation information
+      Simulation_Info <- rbind(Simulation_Info,data.frame(Dataset = i,n = n,Rho = Rho,Repetition = r))
+      i <- i + 1}}}
 ```
 
-Ordinary Least Squares Estimation.
+Frequentisit estimates.
 ```{r}
-#Storage for all data.
+# Storage for results and runtimes.
 Results_LS <- list()
-#Storage for computational runtimes.
 Time_LS <- numeric(length(Datasets))
-#Fit for each data set.
-for (i in 1:length(Datasets)){
-  #Record starting time.
+for (i in seq_along(Datasets)) {
+  #Start clock.
   Start <- Sys.time()
-  Data <- Datasets[[i]]; Results_LS[[i]] <- lm(Y ~ X1 + X2, data = Data)
-  #Maximum likelihood estimate of tau.
-  RSS <- sum(Results_LS[[i]]$residuals^2);n <- nrow(Datasets[[i]]);Tau_MLE <- n/RSS
-  #Record computational runtime in seconds.
-  Time_LS[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-#Display results.
-for (i in 1:length(Results_LS)) {
-  print(paste("Dataset", i));print(summary(Results_LS[[i]]));print(confint(Results_LS[[i]]))
-  #Maximum likelihood estimate of tau.
-  RSS <- sum(Results_LS[[i]]$residuals^2);n <- nrow(Datasets[[i]]);Tau_MLE <- n/RSS
-  print(paste("Tau:", Tau_MLE))
-  #Display computational runtime.
-  print(paste("Runtime (seconds):", Time_LS[i]))}
+  #Select dataset
+  Data <- Datasets[[i]]
+  #Fit linear regression and calculate Maximum likelihood estimate of tau.
+  fit <- lm(Y ~ X1 + X2, data = Data)
+  RSS <- sum(residuals(fit)^2)
+  n <- nrow(Data)
+  Tau_MLE <- n/RSS
+  
+  #Store parameter estimates
+  estimates <- c(Beta0 = unname(coef(fit)[1]),Beta1 = unname(coef(fit)[2]),Beta2 = unname(coef(fit)[3]),Tau = Tau_MLE)
+  Results_LS[[i]] <- list(Means = estimates)
+  #Record run time.
+  Time_LS[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs")
+  )
+}
 ```
 
-Hyper parameters setup.
+Hyperparameters setup.
 ```{r}
+#Baseline hyperparameter values.
 beta0mean <- 0; beta1mean <- 0; beta2mean <- 0
 beta0var <- 4; beta1var <- 4; beta2var <- 4
 taushape <- 2; taurate <- 2
 ```
 
-Importance Sampling.
+Importance Sampling (own code).
 ```{r}
 #Set seed.
 set.seed(4008)
-#Number of prior/posterior samples.
-K <- 50000;nsamples <- 8000
-#Storage for importance sampling results.
+#Number of prior samples.
+K <- 20000
+#Storage for results.
 Results_IS <- list()
-#Storage for computational runtimes.
+# Storage for runtimes.
 Time_IS <- numeric(length(Datasets))
-#Apply importance sampling to each data set.
+
 for (i in 1:length(Datasets)) {
-  #Record starting time.
+  #Start clock.
   Start <- Sys.time()
-  #Select data set.
-  Data <- Datasets[[i]]
-  Y <- Data$Y;X1 <- Data$X1;X2 <- Data$X2
+  #Select dataset.
+  Data <- Datasets[[i]];Y <- Data$Y;X1 <- Data$X1;X2 <- Data$X2
   #Generate samples from the prior distributions.
-  beta0_samples<-rnorm(K,beta0mean,sqrt(beta0var));beta1_samples<-rnorm(K,beta1mean,sqrt(beta1var));beta2_samples<-rnorm(K, beta2mean, sqrt(beta2var));tau_samples<-rgamma(K,shape = taushape, rate = taurate)
-  #Storage for weights.
-  #Storage for log weights.
+  beta0_samples <- rnorm(K, beta0mean, sqrt(beta0var)); beta1_samples <- rnorm(K, beta1mean, sqrt(beta1var));beta2_samples <- rnorm(K, beta2mean, sqrt(beta2var));
+  tau_samples <- rgamma(K, shape = taushape, rate = taurate) 
+  # Storage for log weights.
   logweights <- numeric(K)
-  #Calculate log weights.
-  for (j in 1:K) {logweights[j] <- sum(dnorm(Y,mean = beta0_samples[j] + beta1_samples[j]*X1 + beta2_samples[j]*X2, sd = sqrt(1/tau_samples[j]),log = TRUE))}
-  #Calculate weights.
-  weights <- exp(logweights - max(logweights)); weights <- weights/sum(weights)
+  # Calculate log weights.
+  for (j in 1:K) {
+    logweights[j] <- sum(dnorm(Y,mean = beta0_samples[j] + beta1_samples[j]*X1 + beta2_samples[j]*X2,sd = sqrt(1/tau_samples[j]),log = TRUE))}
+  #Calculate normalised weights.
+  weights <- exp(logweights - max(logweights))
+  weights <- weights/sum(weights)
   #Calculate posterior means.
   posterior_means <- c(Beta0 = sum(weights*beta0_samples),Beta1 = sum(weights*beta1_samples),Beta2 = sum(weights*beta2_samples),Tau = sum(weights*tau_samples))
-  #Generate posterior samples.
-  selected <- sample(1:K, size = nsamples,replace = TRUE, prob = weights)
-  posterior_beta0 <- beta0_samples[selected];posterior_beta1 <- beta1_samples[selected];posterior_beta2 <- beta2_samples[selected];posterior_tau <- tau_samples[selected]
+  #Record runtime.
+  Time_IS[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))
+  #Sort normalised weights.
+  Sorted_Weights <- sort(weights, decreasing = TRUE)
   #Store results.
-  Results_IS[[i]] <- list(Means = posterior_means,Beta0 = posterior_beta0,Beta1 = posterior_beta1,Beta2 = posterior_beta2,Tau = posterior_tau)
-  #Record computational runtime in seconds.
-  Time_IS[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-#Display computational runtimes.
-print(Time_IS)
+  Results_IS[[i]] <- list(Means = posterior_means,Weights = head(Sorted_Weights, 100))}
 ```
 
-Plots.
-```{r}
-#Plot posterior distributions for all data sets.
-for (i in 1:length(Results_IS)){
-  #Set plotting layout.
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  #Posterior of Beta 0.
-  hist(Results_IS[[i]]$Beta0,main = "",xlab = "Beta 0",ylab = "Frequency",xlim = c(0,2));abline(v = Truebeta_0, col = "red")
-  #Posterior of Beta 1.
-  hist(Results_IS[[i]]$Beta1,main = "",xlab = "Beta 1",ylab = "Frequency",xlim = c(-1,4));abline(v = Truebeta_1, col = "red")
-  #Posterior of Beta 2.
-  hist(Results_IS[[i]]$Beta2,main = "",xlab = "Beta 2",ylab = "Frequency",xlim = c(-3,1));abline(v = Truebeta_2, col = "red")
-  #Posterior of Tau.
-  hist(Results_IS[[i]]$Tau,main = "",xlab = "Tau",ylab = "Frequency",xlim = c(0,2));abline(v = Truetau, col = "red")}
-```
-Metropolis-Hastings.
+Metropolis-Hastings (own code).
 ```{r}
 #Calculate log posterior.
 logposterior <- function(param, Data) {
@@ -146,121 +136,76 @@ logposterior <- function(param, Data) {
   #Calculate log likelihood.
   loglikelihood <- sum(dnorm(Data$Y,mean = beta0 + beta1*Data$X1 + beta2*Data$X2, sd = sqrt(1/tau), log = TRUE))
   #Calculate log prior.
-  logprior <- dnorm(beta0, beta0mean, sqrt(beta0var), log = TRUE) +
-              dnorm(beta1, beta1mean, sqrt(beta1var), log = TRUE) +
-              dnorm(beta2, beta2mean, sqrt(beta2var), log = TRUE) +
-              dgamma(tau, shape = taushape, rate = taurate, log = TRUE)
+  logprior <- dnorm(beta0, beta0mean, sqrt(beta0var), log = TRUE) + dnorm(beta1, beta1mean, sqrt(beta1var), log = TRUE) + dnorm(beta2, beta2mean, sqrt(beta2var), log = TRUE) + 
+  dgamma(tau, shape = taushape, rate = taurate, log = TRUE)
   #Return log posterior.
   return(loglikelihood + logprior)}
 ```
 
-
 ```{r}
 #Set seed.
 set.seed(4008)
 #Number of iterations/burn-in.
-iterations <- 10000;burnin <- 2000
-#Storage for Metropolis-Hastings results.
+iterations <- 10000; burnin <- 2000
+#Storage for results.
 Results_MH <- list()
-#Storage for computational runtimes.
+#Storage for runtimes.
 Time_MH <- numeric(length(Datasets))
-#Apply Metropolis-Hastings to each dataset.
+
 for (i in 1:length(Datasets)) {
-  #Record starting time.
+  #Start clock.
   Start <- Sys.time()
   #Select dataset.
   Data <- Datasets[[i]]
-  #Set starting values manually.
+  #Set starting values and proposal standard DVs.
   current <- c(0, 0, 0, 1)
-  #Set proposal standard deviations.
   n <- nrow(Data)
   proposal_sd <- c(0.5, 0.5, 0.5, 0.2)*sqrt(30/n)
   #Storage for samples.
   chain <- matrix(0, nrow = iterations, ncol = 4)
-  accepted <- 0
   #Calculate initial log posterior.
   current_logpost <- logposterior(current, Data)
   #Metropolis-Hastings iterations.
   for (j in 1:iterations) {
+    
     #Generate proposed parameter values.
-    proposed <- c(rnorm(1, mean = current[1], sd = proposal_sd[1]),rnorm(1, mean = current[2], sd = proposal_sd[2]),rnorm(1, mean = current[3], sd = proposal_sd[3]), rnorm(1, mean = current[4], sd = proposal_sd[4]))
+    proposed <- c(rnorm(1, mean = current[1], sd = proposal_sd[1]),rnorm(1, mean = current[2], sd = proposal_sd[2]),rnorm(1, mean = current[3], sd = proposal_sd[3]),rnorm(1, mean = current[4], sd = proposal_sd[4]))
     #Calculate proposed log posterior.
     proposed_logpost <- logposterior(proposed, Data)
     #Accept or reject proposal.
     if (log(runif(1)) < proposed_logpost - current_logpost) {
-      current <- proposed
-      current_logpost <- proposed_logpost
-      accepted <- accepted + 1}
+      current <- proposed;current_logpost <- proposed_logpost}
     #Store current values.
     chain[j,] <- current}
   #Remove burn-in samples.
   chain <- chain[(burnin+1):iterations,]
-  #Extract precision samples.
-  posterior_tau <- chain[,4]
   #Calculate posterior means.
-  posterior_means <- c(Beta0 = mean(chain[,1]),Beta1 = mean(chain[,2]),Beta2 = mean(chain[,3]),Tau = mean(posterior_tau))
-  #Store results.
-  Results_MH[[i]] <- list(Means = posterior_means,Beta0 = chain[,1],Beta1 = chain[,2],Beta2 = chain[,3],Tau = posterior_tau,Acceptance = accepted/iterations)
-  #Record computational runtime in seconds.
-  Time_MH[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-#Display computational runtimes.
-print(Time_MH)
+  posterior_means <- c(Beta0 = mean(chain[,1]),Beta1 = mean(chain[,2]),Beta2 = mean(chain[,3]),Tau = mean(chain[,4]))
+  #Record runtime and store results.
+  Time_MH[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"));Results_MH[[i]] <- list(Means = posterior_means,Beta1 = chain[,2])}
 ```
 
-
-
+Gibbs Sampling (own code).
 ```{r}
-#Plot Metropolis-Hastings chains for all datasets.
-for (i in 1:length(Results_MH)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  #Beta 0.
-  plot(Results_MH[[i]]$Beta0, type = "l",main = "",xlab = "Iteration", ylab = "Beta 0",ylim = c(0,2)) 
-  abline(h = Truebeta_0, col = "red", lty = 2)
-  #Beta 1.
-  plot(Results_MH[[i]]$Beta1, type = "l",main = "",xlab = "Iteration", ylab = "Beta 1",ylim = c(-1,4)) 
-  abline(h = Truebeta_1, col = "red", lty = 2)
-  #Beta 2.
-  plot(Results_MH[[i]]$Beta2, type = "l",main = "",xlab = "Iteration", ylab = "Beta 2",ylim = c(-3,1)) 
-  abline(h = Truebeta_2, col = "red", lty = 2)
-  #Tau.
-  plot(Results_MH[[i]]$Tau, type = "l",main = "",xlab = "Iteration", ylab = "Tau",ylim = c(0,2)) 
-  abline(h = Truetau, col = "red", lty = 2)}
-#Plot Metropolis-Hastings posterior distributions for all datasets.
-for (i in 1:length(Results_MH)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  #Beta 0.
-  hist(Results_MH[[i]]$Beta0,main = "",xlab = "Beta 0",ylab = "Frequency",xlim = c(0,2));abline(v = Truebeta_0, col = "red")
-  #Beta 1.
-  hist(Results_MH[[i]]$Beta1,main = "",xlab = "Beta 1",ylab = "Frequency",xlim = c(-1,4));abline(v = Truebeta_1, col = "red")
-  #Beta 2.
-  hist(Results_MH[[i]]$Beta2, main = "", xlab = "Beta 2", ylab = "Frequency", xlim = c(-3,1));abline(v = Truebeta_2, col = "red")
-  #Tau.
-  hist(Results_MH[[i]]$Tau, main = "", xlab = "Tau", ylab = "Frequency", xlim = c(0,2));abline(v = Truetau, col = "red")}
-```
-
-Gibbs Sampling.
-```{r}
-#Gibbs Sampling.
 #Set seed.
 set.seed(4008)
 #Number of iterations/burn-in.
-iterations <- 10000;burnin <- 2000
-#Storage for Gibbs sampling results.
-Results_Gibbs <- list()
-#Storage for computational runtimes.
-Time_Gibbs <- numeric(length(Datasets))
-#Apply Gibbs sampling to each data set.
+iterations <- 10000; burnin <- 2000
+#Storage for results and runtimes.
+Results_Gibbs <- list();Time_Gibbs <- numeric(length(Datasets))
+
 for (i in 1:length(Datasets)) {
-  #Record starting time.
+  #Start clock.
   Start <- Sys.time()
-  #Select data set.
+  #Select dataset.
   Data <- Datasets[[i]]
-  Y <- Data$Y;X1 <- Data$X1;X2 <- Data$X2;n <- length(Y)
+  Y <- Data$Y; X1 <- Data$X1; X2 <- Data$X2
+  n <- length(Y)
   #Set starting values.
   beta0 <- 0; beta1 <- 0; beta2 <- 0; tau <- 1
   #Storage for posterior samples.
   chain <- matrix(0, nrow = iterations, ncol = 4)
-  #Gibbs sampling iterations.
+  #Iterations.
   for (j in 1:iterations) {
     #Sample Beta 0.
     postvar0 <- 1/(tau*n + 1/beta0var)
@@ -268,11 +213,12 @@ for (i in 1:length(Datasets)) {
     beta0 <- rnorm(1, postmean0, sqrt(postvar0))
     #Sample Beta 1.
     postvar1 <- 1/(tau*sum(X1^2) + 1/beta1var)
-    postmean1 <- postvar1*(tau*sum(X1*(Y - beta0 - beta2*X2)) +beta1mean/beta1var)
+    postmean1 <- postvar1*(tau*sum(X1*(Y - beta0 - beta2*X2)) + 
+                           beta1mean/beta1var)
     beta1 <- rnorm(1, postmean1, sqrt(postvar1))
     #Sample Beta 2.
     postvar2 <- 1/(tau*sum(X2^2) + 1/beta2var)
-    postmean2 <- postvar2*(tau*sum(X2*(Y - beta0 - beta1*X1)) +beta2mean/beta2var)
+    postmean2 <- postvar2*(tau*sum(X2*(Y - beta0 - beta1*X1)) + beta2mean/beta2var)
     beta2 <- rnorm(1, postmean2, sqrt(postvar2))
     #Sample Tau.
     RSS <- sum((Y - beta0 - beta1*X1 - beta2*X2)^2)
@@ -284,351 +230,300 @@ for (i in 1:length(Datasets)) {
   #Remove burn-in samples.
   chain <- chain[(burnin+1):iterations,]
   #Calculate posterior means.
-  posterior_means <- c(Beta0 = mean(chain[,1]), Beta1 = mean(chain[,2]), Beta2 = mean(chain[,3]),Tau = mean(chain[,4]))
-  #Store results.
-  Results_Gibbs[[i]] <- list(Means = posterior_means,Beta0 = chain[,1],Beta1 = chain[,2],Beta2 = chain[,3],Tau = chain[,4])
-  #Record computational runtime in seconds.
-  Time_Gibbs[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-#Display computational runtimes.
-print(Time_Gibbs)
-```
-
-
-Display results.
-```{r}
-# Compare results from all three samplers.
-Methods <- list(IS = Results_IS, MH = Results_MH, Gibbs = Results_Gibbs)
-parameters <- c("Beta0", "Beta1", "Beta2", "Tau")
-for (method in names(Methods)) {
-  for (i in seq_along(Datasets)) {
-    Results <- Methods[[method]][[i]]
-    cat("\n", method, "- Dataset", i, "\n")
-    # Posterior means.
-    print(round(Results$Means, 3))
-    # Absolute estimation errors.
-    print(round(abs(Results$Means - true_values), 3))
-    # 95% credible intervals.
-    CI <- sapply(parameters, function(p)
-      quantile(Results[[p]], c(0.025, 0.975)))
-    print(round(CI, 3))}}
-```
-
-
-```{r}
-#Plot Gibbs sampling chains for all datasets.
-for (i in 1:length(Results_Gibbs)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  #Beta 0.
-  plot(Results_Gibbs[[i]]$Beta0, type = "l",main = "",xlab = "Iteration", ylab = "Beta 0",ylim = c(0,2));abline(h = Truebeta_0, col = "red", lty = 2)
-  #Beta 1.
-  plot(Results_Gibbs[[i]]$Beta1, type = "l", main = "", xlab = "Iteration", ylab = "Beta 1", ylim = c(-1,4)) ;abline(h = Truebeta_1, col = "red", lty = 2)
-  #Beta 2.
-  plot(Results_Gibbs[[i]]$Beta2, type = "l", main = "", xlab = "Iteration", ylab = "Beta 2", ylim = c(-3,1)) ;abline(h = Truebeta_2, col = "red", lty = 2)
-  #Tau.
-  plot(Results_Gibbs[[i]]$Tau, type = "l", main = "", xlab = "Iteration", ylab = "Tau",ylim = c(0,2)) ;abline(h = Truetau, col = "red", lty = 2)}
-#Plot Gibbs sampling posterior distributions for all data sets.
-for (i in 1:length(Results_Gibbs)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  #Beta 0.
-  hist(Results_Gibbs[[i]]$Beta0,main = "",xlab = "Beta 0",ylab = "Frequency",xlim = c(0,2));abline(v = Truebeta_0, col = "red")
-  #Beta 1.
-  hist(Results_Gibbs[[i]]$Beta1,main = "",xlab = "Beta 1",ylab = "Frequency",xlim = c(-1,4));abline(v = Truebeta_1, col = "red")
-  #Beta 2.
-  hist(Results_Gibbs[[i]]$Beta2,main = "",xlab = "Beta 2",ylab = "Frequency",xlim = c(-3,1));abline(v = Truebeta_2, col = "red")
-  #Tau.
-  hist(Results_Gibbs[[i]]$Tau,main = "",xlab = "Tau",ylab = "Frequency",xlim = c(0,2));abline(v = Truetau, col = "red")}
+  posterior_means <- c(Beta0 = mean(chain[,1]),Beta1 = mean(chain[,2]),Beta2 = mean(chain[,3]),Tau = mean(chain[,4]))
+  #Record runtime and store resullts.
+  Time_Gibbs[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"));Results_Gibbs[[i]] <- list(Means = posterior_means,Beta1 = chain[,2])}
 ```
 
 Using packages in R.
-
+Importance Sampling (Package)
 ```{r}
-#Importance Sampling.
-# Set seed.
+
+#Set seed.
 set.seed(4008)
-# Number of prior/posterior samples.
-K <- 50000;nsamples <- 8000
-# Storage for package results.
-Results_IS_pkg <- list()
-# Storage for computational runtimes.
-Time_IS_pkg <- numeric(length(Datasets))
-# Define prior distribution.
+#Number of prior samples.
+K <- 20000
+#Storage for results and runtimes.
+Results_IS_pkg <- list();Time_IS_pkg <- numeric(length(Datasets))
+
+#Define prior distribution.
 logprior_IS <- function(param) {
-  sum(dnorm(param[1:3],mean = c(beta0mean, beta1mean, beta2mean), sd = sqrt(c(beta0var, beta1var, beta2var)),log = TRUE)) + dgamma(param[4], shape = taushape, rate = taurate, log = TRUE)}
-# Define proposal distribution (same as prior).
-proposal_IS <- function(n) { cbind( rnorm(n, beta0mean, sqrt(beta0var)),rnorm(n, beta1mean, sqrt(beta1var)),rnorm(n, beta2mean, sqrt(beta2var)),rgamma(n, shape = taushape, rate = taurate))}
-# Apply importance sampling to each dataset.
+  sum(dnorm(param[1:3],mean = c(beta0mean, beta1mean, beta2mean),sd = sqrt(c(beta0var, beta1var, beta2var)),log = TRUE)) + dgamma(param[4], shape = taushape, rate = taurate, log = TRUE)}
+
+#Define proposal distribution (same as prior).
+proposal_IS <- function(n) {
+  cbind(rnorm(n, beta0mean, sqrt(beta0var)),rnorm(n, beta1mean, sqrt(beta1var)),rnorm(n, beta2mean, sqrt(beta2var)),rgamma(n, shape = taushape, rate = taurate))}
+
+#Apply importance sampling to each dataset.
 for (i in 1:length(Datasets)) {
-  # Record starting time.
+  #Start clock.
   Start <- Sys.time()
-  # Select dataset.
   Data <- Datasets[[i]]
-  # Define log posterior.
-  target <- function(param) {sum(dnorm(Data$Y,mean = param[1] + param[2]*Data$X1 + param[3]*Data$X2,sd = sqrt(1/param[4]),log = TRUE)) + logprior_IS(param)}
-  # Run package importance sampling.
-  fit <- CompRiskRel::importance_sampling_censored(log_target = target,proposal_pdf = function(param) exp(logprior_IS(param)),rproposal = proposal_IS,n_sim = K)
-  # Generate posterior samples using package weights.
-  selected <- sample(1:K, size = nsamples, replace = TRUE, prob = fit$weights)
-  samples <- fit$draws[selected, ]
-  # Store results.
-  Results_IS_pkg[[i]] <- list(Means = setNames(fit$post_means, c("Beta0", "Beta1", "Beta2", "Tau")), Beta0 = samples[,1], Beta1 = samples[,2], Beta2 = samples[,3], Tau = samples[,4])
-  # Record computational runtime in seconds.
-  Time_IS_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-# Display computational runtimes.
-print(Time_IS_pkg)
+  
+  #Define log posterior.
+  target <- function(param) {
+    logposterior(param, Data)}
+  #Run package importance sampling.
+  fit <- CompRiskRel::importance_sampling_censored(log_target = target, proposal_pdf = function(param) exp(logprior_IS(param)),rproposal = proposal_IS,n_sim = K)
+  
+  #Extract posterior means.
+  posterior_means <- setNames(fit$post_means,c("Beta0", "Beta1", "Beta2", "Tau"))
+  
+  #Record runtime and results.
+  Time_IS_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"));Results_IS_pkg[[i]] <- list(Means = posterior_means)}
 ```
-
+Metropolis-Hastings (R package).
 
 ```{r}
-# Display importance sampling package results.
-for (i in 1:length(Results_IS_pkg)) {
-  print(paste("Dataset", i))
-  # Posterior means.
-  print(Results_IS_pkg[[i]]$Means)}
-# Calculate 95% credible intervals.
-for (i in 1:length(Results_IS_pkg)) {
-  print(paste("Dataset", i))
-  print(quantile(Results_IS_pkg[[i]]$Beta0, c(0.025, 0.975)))
-  print(quantile(Results_IS_pkg[[i]]$Beta1, c(0.025, 0.975)))
-  print(quantile(Results_IS_pkg[[i]]$Beta2, c(0.025, 0.975)))
-  print(quantile(Results_IS_pkg[[i]]$Tau, c(0.025, 0.975)))}
-```
-
-
-```{r}
-# Plot importance sampling package results using R package.
-for (i in 1:length(Results_IS_pkg)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1))
-  parameters <- c("Beta0", "Beta1", "Beta2", "Tau")
-  for (j in 1:4) {
-    hist(Results_IS_pkg[[i]][[parameters[j]]], main = "", xlab = parameters[j], ylab = "Frequency");abline(v = true_values[j], col = "red")}}
-```
-
-
-
-
-```{r}
-# Metropolis-Hastings using R package.
+#Set seed.
 set.seed(4008)
-# Storage for package results and runtimes.
+
+#Storage for results and runtimes.
 Results_MH_pkg <- list()
 Time_MH_pkg <- numeric(length(Datasets))
+
 for (i in 1:length(Datasets)) {
+  #Start clock.
   Start <- Sys.time()
+  
+  #Select dataset.
   Data <- Datasets[[i]]
   n <- nrow(Data)
- # Same proposal standard deviations as own implementation.
+  
+  #proposal standard DVs.
   proposal_sd <- c(0.5, 0.5, 0.5, 0.2)*sqrt(30/n)
-  # Run package Metropolis-Hastings.
-  fit <- mcmc::metrop(obj = function(param) logposterior(param, Data),initial = c(0, 0, 0, 1),nbatch = 10000,blen = 1,scale = proposal_sd)
-  # Remove burn-in.
-  samples <- fit$batch[2001:10000, ]
+  
+  #Run package Metropolis-Hastings.
+  fit <- mcmc::metrop(obj = function(param) logposterior(param, Data),initial = c(0, 0, 0, 1),nbatch = iterations,blen = 1,scale = proposal_sd)
+  #Remove burn-in.
+  samples <- fit$batch[(burnin+1):iterations, ]
+  #Name parameters.
   colnames(samples) <- c("Beta0", "Beta1", "Beta2", "Tau")
-  # Store results.
-  Results_MH_pkg[[i]] <- list(Means = colMeans(samples),Beta0 = samples[,1],Beta1 = samples[,2],Beta2 = samples[,3],Tau = samples[,4],Acceptance = fit$accept)
-  # Record computational runtime.
-  Time_MH_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-print(Time_MH_pkg)
+  #Calculate posterior means.
+  posterior_means <- colMeans(samples)
+  #Record runtime and results.
+  Time_MH_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"));  Results_MH_pkg[[i]] <- list(Means = posterior_means)}
 ```
-
+Gibbs Sampling (R package)
 ```{r}
-# Display Metropolis-Hastings package results.
-parameters <- c("Beta0", "Beta1", "Beta2", "Tau")
-for (i in 1:length(Results_MH_pkg)) {
-  Results <- Results_MH_pkg[[i]]
-  print(paste("Dataset", i))
-  # Posterior means.
-  print("Posterior means:")
-  print(round(Results$Means, 3))
-  # Absolute estimation errors.
-  print("Absolute estimation errors:")
-  print(round(abs(Results$Means - true_values), 3))
-  # 95% credible intervals.
-  print("95% credible intervals:")
-  CI <- sapply(parameters, function(p)
-    quantile(Results[[p]], c(0.025, 0.975)))
-  print(round(CI, 3))
-  # Acceptance rate.
-  print("Acceptance rate:")
-  print(round(Results$Acceptance, 3))}
-```
-
-```{r}
-# Gibbs Sampling using R package.
-# Set seed.
-set.seed(4008)
-# Storage for package results.
-Results_Gibbs_pkg <- list()
-# Storage for computational runtimes.
-Time_Gibbs_pkg <- numeric(length(Datasets))
-# Apply Gibbs sampling to each dataset.
+#Storage for results and runtimes.
+Results_Gibbs_pkg <- list();Time_Gibbs_pkg <- numeric(length(Datasets))
 for (i in 1:length(Datasets)) {
-  # Record starting time.
+  #Start clock.
   Start <- Sys.time()
-  # Select dataset.
   Data <- Datasets[[i]]
-  # Run Gibbs sampler.
-  fit <- MCMCregress(Y ~ X1 + X2, data = Data, burnin = 2000, mcmc = 8000, thin = 1, seed = 4008 + i, beta.start = c(0,0,0), b0 = 0, B0 = 0.25, c0 = 4, d0 = 4)
-  # Extract posterior samples.
+  #Run Gibbs sampler.
+  fit <- MCMCpack::MCMCregress(Y ~ X1 + X2,data = Data,burnin = burnin,mcmc = iterations - burnin,thin = 1,seed = 4008 + i,beta.start = c(0,0,0),b0 = 0,B0 = 0.25,c0 = 4,d0 = 4)
+  #Extract posterior samples.
   samples <- as.matrix(fit)
-  # Convert variance to precision.
+  #Convert variance to precision.
   posterior_tau <- 1/samples[,"sigma2"]
-  # Calculate posterior means.
+  #Calculate posterior means.
   posterior_means <- c(Beta0 = mean(samples[,"(Intercept)"]),Beta1 = mean(samples[,"X1"]),Beta2 = mean(samples[,"X2"]),Tau = mean(posterior_tau))
-  # Store results.
-  Results_Gibbs_pkg[[i]] <- list(Means = posterior_means,Beta0 = samples[,"(Intercept)"],Beta1 = samples[,"X1"],Beta2 = samples[,"X2"],Tau = posterior_tau)
-  # Record computational runtime in seconds.
-  Time_Gibbs_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"))}
-# Display computational runtimes.
-print(Time_Gibbs_pkg)
+  
+  #Record runtime and results.
+  Time_Gibbs_pkg[i] <- as.numeric(difftime(Sys.time(), Start, units = "secs"));  Results_Gibbs_pkg[[i]] <- list(Means = posterior_means)}
+```
+
+Displaying results and calculating performance measures.
+```{r}
+#Combine inference methods.
+Methods <- list("LS/ML" = Results_LS,"IS" = Results_IS,"MH" = Results_MH,"GS" = Results_Gibbs,"IS_pkg" = Results_IS_pkg,"MH_pkg" = Results_MH_pkg,"GS_pkg" = Results_Gibbs_pkg)
+#Parameter names.
+parameters <- names(true_values)
+
+#Storage for simulation results.
+Simulation_Results <- data.frame()
+
+#Take estimates from each method and dataset.
+for (method in names(Methods)) {
+  for (i in 1:length(Datasets)) {
+    estimates <- Methods[[method]][[i]]$Means
+    Simulation_Results <- rbind(Simulation_Results,data.frame(Dataset = i,n = Simulation_Info$n[i],Rho = Simulation_Info$Rho[i], Repetition = Simulation_Info$Repetition[i],Method = method,Parameter = parameters,Estimate = as.numeric(estimates[parameters]),True = as.numeric(true_values[parameters])))}}
+
 ```
 
 
 ```{r}
-# Display Gibbs sampling package results.
-for (i in 1:length(Results_Gibbs_pkg)) {
-  print(paste("Dataset", i))
-  print(Results_Gibbs_pkg[[i]]$Means)}
-# Calculate 95% credible intervals.
-for (i in 1:length(Results_Gibbs_pkg)) {
-  print(paste("Dataset", i))
-  print(quantile(Results_Gibbs_pkg[[i]]$Beta0, c(0.025, 0.975)))
-  print(quantile(Results_Gibbs_pkg[[i]]$Beta1, c(0.025, 0.975)))
-  print(quantile(Results_Gibbs_pkg[[i]]$Beta2, c(0.025, 0.975)))
-  print(quantile(Results_Gibbs_pkg[[i]]$Tau, c(0.025, 0.975)))}
+#Calculate performance measures across repetitions.
+Performance <- Simulation_Results %>%
+  group_by(n, Rho, Method, Parameter) %>%
+  summarise(Bias = mean(Estimate - True),SD = sd(Estimate),RMSE = sqrt(mean((Estimate - True)^2)),.groups = "drop")
+```
+
+```{r}
+#Select own implementations and LS/ML.
+Own_Performance <- Performance %>%
+  filter(Method %in% c("LS/ML", "IS", "MH", "GS"))
+
+#Combine bias and empirical SD.
+Table1 <- Own_Performance %>%
+  mutate(Bias_SD = sprintf("%.3f (%.3f)", Bias, SD)) %>%
+  dplyr::select(n, Rho, Method, Parameter, Bias_SD)
+
+#Arrange parameters into separate columns.
+Table1 <- reshape(as.data.frame(Table1),idvar = c("n", "Rho", "Method"),timevar = "Parameter",direction = "wide")
+
+print(Table1)
+```
+
+```{r}
+#Plot RMSE against sample size.
+ggplot(Own_Performance,aes(x = factor(n),y = RMSE,colour = Method,group = Method)) +geom_point() +geom_line() +facet_grid(Parameter ~ Rho, scales = "free_y") +labs(
+    x = "Sample size (n)",y = "RMSE",colour = "Method") +theme_bw() +theme(legend.position = "top",panel.grid = element_blank())
 ```
 
 
 ```{r}
-# Plot Gibbs sampling package results.
-for (i in 1:length(Results_Gibbs_pkg)) {
-  par(mfrow = c(2,2), mar = c(4,4,1,1), mgp = c(2.2,0.7,0))  
-  #Posterior of Beta 0.
-  hist(Results_Gibbs_pkg[[i]]$Beta0, main = "", xlab = "Beta 0", ylab = "Frequency"); abline(v = Truebeta_0, col = "red")
-  #Posterior of Beta 1.
-  hist(Results_Gibbs_pkg[[i]]$Beta1, main = "", xlab = "Beta 1", ylab = "Frequency"); abline(v = Truebeta_1, col = "red")
-  #Posterior of Beta 2.
-  hist(Results_Gibbs_pkg[[i]]$Beta2, main = "", xlab = "Beta 2", ylab = "Frequency"); abline(v = Truebeta_2, col = "red")
-  #Posterior of Tau.
-  hist(Results_Gibbs_pkg[[i]]$Tau, main = "", xlab = "Tau", ylab = "Frequency"); abline(v = Truetau, col = "red")}
+#Select first repetition of each scenario.
+Indices <- which(Simulation_Info$Repetition == 1)
+
+#Storage for importance weight results.
+Weight_Results <- data.frame()
+
+for (i in Indices) {
+  weights <- Results_IS[[i]]$Weights
+  Weight_Results <- rbind(Weight_Results,data.frame(n = Simulation_Info$n[i],Rho = Simulation_Info$Rho[i],Rank = 1:length(weights),Weight = weights))}
 ```
 
-Prior sensitivity. 
 ```{r}
-# Prior sensitivity analysis.
-set.seed(4008)
-# Different coefficient prior variances.
-prior_vars <- c(0.25, 4, 25)
-# Number of iterations and burn-in.
-iterations <- 10000;burnin <- 2000
-# Storage for results.
-Results_Prior <- list()
-for (v in prior_vars) {
-  Results_Prior[[as.character(v)]] <- list()
-  # Compare small and large datasets.
-  for (i in c(1,5)) {
-    Data <- Datasets[[i]];Y <- Data$Y;X1 <- Data$X1;X2 <- Data$X2;n <- length(Y)
-    # Starting values.
-    beta0 <- 0; beta1 <- 0; beta2 <- 0; tau <- 1
-    # Storage for posterior samples.
-    chain <- matrix(0, nrow = iterations, ncol = 4)
-    for (j in 1:iterations) {
-      # Sample Beta 0.
-      postvar0 <- 1/(tau*n + 1/v)
-      postmean0 <- postvar0*(tau*sum(Y - beta1*X1 - beta2*X2) + beta0mean/v)
-      beta0 <- rnorm(1, postmean0, sqrt(postvar0))
-      # Sample Beta 1.
-      postvar1 <- 1/(tau*sum(X1^2) + 1/v)
-      postmean1 <- postvar1*(tau*sum(X1*(Y - beta0 - beta2*X2)) + beta1mean/v)
-      beta1 <- rnorm(1, postmean1, sqrt(postvar1))
-      # Sample Beta 2.
-      postvar2 <- 1/(tau*sum(X2^2) + 1/v)
-      postmean2 <- postvar2*(tau*sum(X2*(Y - beta0 - beta1*X1)) + beta2mean/v)
-      beta2 <- rnorm(1, postmean2, sqrt(postvar2))
-      # Sample Tau.
-      RSS <- sum((Y - beta0 - beta1*X1 - beta2*X2)^2)
-      postshape <- taushape + n/2
-      postrate <- taurate + RSS/2
-      tau <- rgamma(1, shape = postshape, rate = postrate)
-
-      # Store samples.
-      chain[j,] <- c(beta0, beta1, beta2, tau)}
-    # Remove burn-in.
-    chain <- chain[(burnin+1):iterations,]
-    colnames(chain) <- c("Beta0", "Beta1", "Beta2", "Tau")
-    # Posterior means and 95% credible intervals.
-    posterior_means <- colMeans(chain)
-    credible_intervals <- apply(chain, 2, quantile, probs = c(0.025, 0.975))
-    # Store results.
-    Results_Prior[[as.character(v)]][[as.character(i)]] <-
-      list(Means = posterior_means,CI = credible_intervals,Samples = chain)
-    # Display results.
-    cat("\nPrior variance:", v, "| Dataset:", i, "\n")
-    print(round(posterior_means, 3))
-    print(round(credible_intervals, 3))}}
+#Plot the largest 100 normalised importance weights.
+ggplot(Weight_Results, aes(x = Rank, y = Weight)) +
+  geom_segment(aes(xend = Rank, yend = 0)) +
+  facet_grid(Rho ~ n) +
+  labs(x = "Rank of importance weight",y = "Normalised importance weight") +theme_bw() +theme(panel.grid = element_blank())
 ```
-Plot posterior densities for prior sensitivity analysis.
+
 ```{r}
-#Plot posterior densities for prior sensitivity analysis.
-Prior_Densities <- data.frame()
-#Extract posterior samples for Beta1 and Beta2.
-for (v in prior_vars) {
-  for (i in c(1,5)) {
-    Prior_Densities <- rbind(Prior_Densities,
-      data.frame(Beta1 = Results_Prior[[as.character(v)]][[as.character(i)]]$Samples[,"Beta1"],Beta2 = Results_Prior[[as.character(v)]][[as.character(i)]]$Samples[,"Beta2"],Prior = as.character(v), Dataset = i))}}
-#Label prior variances.
-Prior_Densities$Prior <- factor(Prior_Densities$Prior,levels = c("0.25","4","25"))
-#Label datasets.
-Prior_Densities$Dataset <- factor(Prior_Densities$Dataset,levels = c(1,5), labels = c("n = 30","n = 1000"))
-#Plot posterior densities for Beta1.
-ggplot(Prior_Densities, aes(x = Beta1, colour = Prior)) +geom_density(linewidth = 1) +geom_vline(xintercept = Truebeta_1, colour = "red", linetype = "dashed") +facet_wrap(~Dataset, scales = "free_y") +labs(x = expression(beta[1]), y = "Posterior density", colour = "Prior variance") +theme_bw() +theme(legend.position = "top", panel.grid = element_blank())
-#Plot posterior densities for Beta2.
-ggplot(Prior_Densities, aes(x = Beta2, colour = Prior)) +geom_density(linewidth = 1) +geom_vline(xintercept = Truebeta_2, colour = "red", linetype = "dashed") +facet_wrap(~Dataset, scales = "free_y") +labs(x = expression(beta[2]), y = "Posterior density", colour = "Prior variance") +theme_bw() +theme(legend.position = "top", panel.grid = element_blank())
+#Select first repetition for n = 250.
+Indices <- which(Simulation_Info$n == 250 &
+                 Simulation_Info$Repetition == 1)
+#Storage for plot data.
+Trace_Results <- data.frame()
+
+for (i in Indices) {
+  #Metropolis-Hastings samples.
+  Trace_Results <- rbind(Trace_Results,data.frame(Iteration = (burnin+1):iterations,Beta1 = Results_MH[[i]]$Beta1,Rho = Simulation_Info$Rho[i],Method = "MH"))
+  #Gibbs samples.
+  Trace_Results <- rbind(Trace_Results,data.frame(Iteration = (burnin+1):iterations,Beta1 = Results_Gibbs[[i]]$Beta1,Rho = Simulation_Info$Rho[i],Method = "GS"))}
 ```
 
 
-Bar chart for Confidence/Credible interval sizes.
 ```{r}
-#For beta1.
-#Storage for interval widths.
-Widths <- data.frame()
-#Calculate interval widths for each dataset.
-for (i in 1:length(Datasets)) {
-  #Least squares confidence interval width.
-  LS <- diff(confint(Results_LS[[i]])["X1",])
-  #Bayesian credible interval widths.
-  IS <- diff(quantile(Results_IS[[i]]$Beta1, c(0.025,0.975)))
-  MH <- diff(quantile(Results_MH[[i]]$Beta1, c(0.025,0.975)))
-  GS <- diff(quantile(Results_Gibbs[[i]]$Beta1, c(0.025,0.975)))
-  #Store interval widths.
-  Widths <- rbind(Widths, data.frame(Dataset = i,Method = c("LS/ML","IS","MH","GS"),Width = c(LS,IS,MH,GS)))}
-#Label datasets.
-Widths$Dataset <- factor(Widths$Dataset, levels = 1:6,labels = c("n=30\nrho=0","n=30\nrho=0.9","n=250\nrho=0","n=250\nrho=0.9","n=1000\nrho=0","n=1000\nrho=0.9"))
-#Order inference methods.
-Widths$Method <- factor(Widths$Method,levels = c("LS/ML","IS","MH","GS"))
-#Plot interval widths.
-ggplot(Widths, aes(x = Dataset, y = Width, fill = Method)) +geom_col(position = "dodge") +labs(x = "", y = "95% interval width") +theme_bw() +theme(legend.position = "top",panel.grid = element_blank())
+#Plot MCMC traces.
+ggplot(Trace_Results, aes(x = Iteration, y = Beta1)) +geom_line(linewidth = 0.2) +geom_hline(yintercept = Truebeta_1, colour = "red", linetype = "dashed") +facet_grid(Method ~ Rho) +labs(x = "Iteration", y = expression(beta[1])) +theme_bw() +theme(panel.grid = element_blank())
 ```
+
 ```{r}
-#For Beta2.
-#Storage for interval widths.
-Widths <- data.frame()
-#Calculate interval widths for each dataset.
-for (i in 1:length(Datasets)) {
-  #Least squares confidence interval width.
-  LS <- diff(confint(Results_LS[[i]])["X2",])
-  #Bayesian credible interval widths.
-  IS <- diff(quantile(Results_IS[[i]]$Beta2, c(0.025,0.975)))
-  MH <- diff(quantile(Results_MH[[i]]$Beta2, c(0.025,0.975)))
-  GS <- diff(quantile(Results_Gibbs[[i]]$Beta2, c(0.025,0.975)))
-  #Store interval widths.
-  Widths <- rbind(Widths, data.frame(Dataset = i,Method = c("LS/ML","IS","MH","GS"),Width = c(LS,IS,MH,GS)))}
-#Label datasets.
-Widths$Dataset <- factor(Widths$Dataset, levels = 1:6,
-  labels = c("n=30\nrho=0","n=30\nrho=0.9","n=250\nrho=0","n=250\nrho=0.9","n=1000\nrho=0","n=1000\nrho=0.9"))
-#Order inference methods.
-Widths$Method <- factor(Widths$Method,levels = c("LS/ML","IS","MH","GS"))
-#Plot interval widths.
-ggplot(Widths, aes(x = Dataset, y = Width, fill = Method)) +geom_col(position = "dodge") +labs(x = "", y = "95% interval width") +theme_bw() + theme(legend.position = "top",panel.grid = element_blank())
+#Own Bayesian implementations.
+Own_Methods <- list(IS = Results_IS,MH = Results_MH,GS = Results_Gibbs)
+
+#package implementations.
+Package_Methods <- list(
+  IS = Results_IS_pkg,
+  MH = Results_MH_pkg,
+  GS = Results_Gibbs_pkg)
+
+#Storage for differences.
+Differences <- data.frame()
+
+for (method in names(Own_Methods)) {
+  for (i in 1:length(Datasets)) {
+    #Take posterior means.
+    Own_Means <- Own_Methods[[method]][[i]]$Means[parameters]
+    Package_Means <- Package_Methods[[method]][[i]]$Means[parameters]
+    
+    #Calculate absolute differences.
+    Absolute_Difference <- abs(Own_Means - Package_Means)
+    
+    #Store differences.
+    Differences <- rbind(Differences,data.frame(n = Simulation_Info$n[i],Rho = Simulation_Info$Rho[i],Method = method,Parameter = parameters,Difference = as.numeric(Absolute_Difference)))}}
 ```
+
+```{r}
+#Calculate mean absolute differences.
+Agreement <- Differences %>%
+  group_by(n, Rho, Method, Parameter) %>%
+  summarise(
+    MAD = mean(Difference),
+    .groups = "drop")
+print(Agreement, n = Inf)
+```
+
+
+
+```{r}
+#Combine computational runtimes.
+Times <- list("LS/ML" = Time_LS,"IS" = Time_IS,"MH" = Time_MH,"GS" = Time_Gibbs,"IS_pkg" = Time_IS_pkg,"MH_pkg" = Time_MH_pkg,"GS_pkg" = Time_Gibbs_pkg)
+
+#Storage for runtime results.
+Runtime_Results <- data.frame()
+
+for (method in names(Times)) {
+Runtime_Results <- rbind(Runtime_Results,data.frame(n = Simulation_Info$n, Rho = Simulation_Info$Rho,Method = method, Runtime = Times[[method]]))}
+```
+
+```{r}
+#Summarise computational runtimes.
+Runtime_Summary <- Runtime_Results %>%
+  group_by(n, Rho, Method) %>%
+  summarise(Mean_Time = mean(Runtime),SD_Time = sd(Runtime),.groups = "drop")
+print(Runtime_Summary, n = Inf)
+```
+
+```{r}
+#Combine mean and SD of computational runtime.
+Table3 <- Runtime_Summary %>%
+  mutate(Time_SD = sprintf("%.4f (%.4f)", Mean_Time, SD_Time)) %>%
+  dplyr::select(n, Rho, Method, Time_SD)
+#Arrange methods into columns.
+Table3 <- reshape(as.data.frame(Table3),idvar = c("n", "Rho"),timevar = "Method",direction = "wide")
+
+print(Table3)
+```
+Prior sensitivity analysis
+```{r}
+#Reuse results from the original prior.
+Prior_Results <- Simulation_Results %>%
+  filter(Method == "GS_pkg") %>%
+  mutate(Prior_Variance = 4) %>%
+  dplyr::select(-Method)
+#Alternative prior variances.
+prior_vars <- c(0.25, 25)
+for (k in 1:length(prior_vars)) {
+  #Select prior variance.
+  v <- prior_vars[k]
+  for (i in 1:length(Datasets)) {
+    #Select dataset.
+    Data <- Datasets[[i]]
+    #Run Gibbs sampler with alternative prior.
+    fit <- MCMCpack::MCMCregress(Y ~ X1 + X2,data = Data,burnin = burnin,mcmc = iterations - burnin,thin = 1,seed = 6000 + (k-1)*length(Datasets) + i,beta.start = c(0,0,0),b0 = 0,B0 = 1/v,c0 = 4,d0 = 4)
+    #Extract posterior samples.
+    samples <- as.matrix(fit)
+    #Convert variance to precision.
+    posterior_tau <- 1/samples[,"sigma2"]
+    #Calculate posterior means.
+    posterior_means <- c(Beta0 = mean(samples[,"(Intercept)"]),Beta1 = mean(samples[,"X1"]),Beta2 = mean(samples[,"X2"]),Tau = mean(posterior_tau))
+    #Store results.
+    Prior_Results <- rbind(Prior_Results,data.frame(Dataset = i,n = Simulation_Info$n[i],Rho = Simulation_Info$Rho[i],Repetition = Simulation_Info$Repetition[i],Parameter = parameters,Estimate = as.numeric(posterior_means[parameters]),True = as.numeric(true_values[parameters]),Prior_Variance = v))}}
+```
+
+```{r}
+#Calculate performance measures for each prior.
+Prior_Performance <- Prior_Results %>%
+  group_by(n, Rho, Prior_Variance, Parameter) %>%
+  summarise(Bias = mean(Estimate - True),SD = sd(Estimate),RMSE = sqrt(mean((Estimate - True)^2)),.groups = "drop")
+
+```
+
+```{r}
+#Select slope coefficients.
+Prior_Slopes <- Prior_Performance %>%
+  filter(Parameter %in% c("Beta1", "Beta2"))
+#Plot bias for different prior variances.
+ggplot(Prior_Slopes,aes(x = factor(n),y = Bias,colour = factor(Prior_Variance),group = Prior_Variance)) +geom_hline(yintercept = 0, linetype = "dashed") +geom_point() +geom_line() +facet_grid(Parameter ~ Rho, scales = "free_y") +labs(x = "Sample size",y = "Bias",
+colour = "Prior variance") +theme_bw() +theme(legend.position = "top",panel.grid = element_blank())
+```
+
 
 
