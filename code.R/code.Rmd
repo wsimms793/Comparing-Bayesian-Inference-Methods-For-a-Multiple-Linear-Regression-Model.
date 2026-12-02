@@ -512,7 +512,7 @@ for (k in 1:length(prior_vars)) {
 #Calculate performance measures for each prior.
 Prior_Performance <- Prior_Results %>%
   group_by(n, Rho, Prior_Variance, Parameter) %>%
-  summarise(Bias = mean(Estimate - True),SD = sd(Estimate),RMSE = sqrt(mean((Estimate - True)^2)),.groups = "drop")
+  summarise(Bias = mean(Estimate - True), .groups = "drop")
 
 ```
 
